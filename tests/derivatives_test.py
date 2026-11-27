@@ -9,7 +9,8 @@ from maxlike.func import (
     X, Take, Scalar, Vector, Constant, Linear, QuadraticForm, Quadratic,
     RandomWalk, Exp,
     Log, Sigmoid, Logistic, Poisson, LogNegativeBinomial, NegativeBinomial,
-    Sum, Product, Collapse, MarkovMatrix, MarkovVector, CollapseMatrix)
+    Sum, Product, Collapse, MarkovMatrix, MarkovVector, CollapseMatrix,
+    DiagonalInflatedPoisson, DixonColes, BivariatePoisson)
 from .numdiff import derivative_errors
 
 
@@ -169,6 +170,43 @@ def indexed():
     }
 
 
+# scores of 9 matches, including the four low scores of Dixon-Coles
+GX = np.array([0, 0, 1, 1, 2, 3, 0, 1, 4])
+GY = np.array([0, 1, 0, 1, 2, 1, 3, 1, 0])
+SA = rng.normal(0, .2, 9)
+SB = rng.normal(0, .2, 9)
+
+
+def score_model(foo, shape=H):
+    # the score function of the Take-based rates of the two teams
+    home = Sum(1)
+    home.add(Take(HOME), 0, 0)
+    home.add(-Take(AWAY), 1, 0)
+    home.add(Vector(VENUE), 2, 0)
+    away = Sum(1)
+    away.add(Take(AWAY), 0, 0)
+    away.add(-Take(HOME), 1, 0)
+    away.add(Vector(-VENUE), 2, 0)
+    third = Sum(1)
+    third.add(Scalar(), 3, [])
+    return foo @ [home, away, third]
+
+
+SCORES = {
+    "DiagonalInflatedPoisson": (DiagonalInflatedPoisson(GX, GY),
+                                [SA, SB, .3]),
+    "DixonColes": (DixonColes(GX, GY), [SA, SB, .1]),
+    "BivariatePoisson": (BivariatePoisson(GX, GY), [SA, SB, -1.2]),
+    "DiagonalInflatedPoisson (delta per match)": (
+        DiagonalInflatedPoisson(GX, GY), [SA, SB, P]),
+    "DixonColes @ Take": (score_model(DixonColes(GX, GY)),
+                          [A, B, H, .1]),
+    "BivariatePoisson @ Take": (score_model(BivariatePoisson(GX, GY)),
+                                [A, B, H, -1.2]),
+    "DiagonalInflatedPoisson @ Take": (
+        score_model(DiagonalInflatedPoisson(GX, GY)), [A, B, H, .3]),
+}
+
 ELEMENTARY = {
     "X": (X(), [U]),
     "Scalar": (Scalar(), [.7]),
@@ -282,6 +320,18 @@ class Test(unittest.TestCase):
 
     def test_indexed(self):
         self.check(indexed())
+
+    def test_scores(self):
+        self.check(SCORES)
+
+    def test_score_probabilities_sum_to_one(self):
+        # the three joint distributions are normalised on a large grid
+        gx, gy = np.meshgrid(np.arange(30), np.arange(30), indexing="ij")
+        a, b = np.full(gx.size, .3), np.full(gx.size, -.2)
+        for foo, c in ((DiagonalInflatedPoisson, .5), (DixonColes, .1),
+                       (BivariatePoisson, -1.)):
+            total = np.exp(foo(gx.ravel(), gy.ravel())([a, b, c]).values).sum()
+            self.assertAlmostEqual(total, 1., places=8, msg=foo.__name__)
 
 
 if __name__ == "__main__":

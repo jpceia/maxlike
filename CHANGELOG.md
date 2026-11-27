@@ -55,6 +55,16 @@
   `std_error()` computes only the diagonal of the inverse. Attack/defence
   model with 5 000 teams and 100 000 rows on one thread: 10 s and 0.3 GB,
   against 130 s and 4.6 GB on the grid.
+- `func.DiagonalInflatedPoisson`, `func.DixonColes` and
+  `func.BivariatePoisson`: log-probability of an observed football score
+  (x, y) from the two log rates and one shape parameter (draw inflation,
+  Dixon-Coles rho, common-shock mean), with exact derivatives that stay
+  elementwise in the observations. Fit them with `LogLikelihood`
+  (see `docs/studies/football`).
+- `docs/studies/football`: a study of football score models on real match
+  results, out of sample (loader, walk-forward comparison of nine model
+  families plus two combinations, executed notebook). The data are read
+  from a local folder and are not part of the repository.
 
 ### Changed
 - A subclass of a concrete `Func` inherits the methods it does not

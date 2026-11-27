@@ -5,3 +5,4 @@ from .func import Linear, QuadraticForm, Quadratic, RandomWalk, X, Take, Constan
 from .matrix import MarkovMatrix, MarkovVector, CollapseMatrix
 from .sigmoid import Sigmoid, Logistic, ArcTan
 from .order_statistic import FirstOrderStatistic
+from .score import DiagonalInflatedPoisson, DixonColes, BivariatePoisson
