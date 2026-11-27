@@ -15,6 +15,7 @@ sys.path.insert(0, STUDY)
 
 import data  # noqa: E402
 import score_models as sm  # noqa: E402
+import market as mk  # noqa: E402
 
 
 def simulate(n=6000, seed=0, delta=0.4, n_teams=12):
@@ -179,6 +180,84 @@ class Test(unittest.TestCase):
                                2 / np.pi * np.arcsin(.5))
         self.assertAlmostEqual(sm.kendall_tau("Gumbel", 2.), .5)
         self.assertGreater(sm.kendall_tau("Frank", 5.), 0)
+
+    def test_demargin(self):
+        odds = np.array([[1.5, 4.2, 7.0], [2.9, 3.2, 2.6], [1.9, 1.95, 1e9]])
+        for f in (mk.shin, mk.power_method, mk.proportional):
+            p = f(odds[:2])
+            np.testing.assert_allclose(p.sum(1), 1.)
+            self.assertTrue((p > 0).all())
+        raw = 1 / odds[:2]
+        raw = raw / raw.sum(1, keepdims=True)
+        # Shin takes more margin from the longshot than proportional scaling
+        self.assertLess(mk.shin(odds[:2])[0, 2], raw[0, 2])
+        self.assertGreater(mk.shin(odds[:2])[0, 0], raw[0, 0])
+        # two-way market without margin: unchanged
+        np.testing.assert_allclose(mk.shin(np.array([[2., 2.]])), [[.5, .5]])
+
+    def test_margins_and_handicap(self):
+        p = sm.grid_poisson(np.array([1.4]), np.array([1.1]))
+        m = mk.margin_pmf(p)
+        self.assertAlmostEqual(m.sum(), 1.)
+        self.assertAlmostEqual(m[0, sm.GRID - 1], np.trace(p[0]))
+        # level handicap = draw no bet; a quarter line is the mean of
+        # its two half-lines
+        o = sm.outcome_probs(p)[0]
+        self.assertAlmostEqual(mk.ah_home(p, [0.])[0], o[0] / (o[0] + o[2]))
+        q = mk.ah_home(p, [-.25])[0]
+        self.assertTrue(0 < q < 1)
+
+    def test_calibration_recovers_rates(self):
+        lh, la = np.array([1.8, .9, 1.2]), np.array([.7, 1.4, 1.2])
+        for shape in (sm.grid_poisson, lambda a, b: sm.grid_draw(a, b, .1)):
+            g = shape(lh, la)
+            target = mk.Target("1x2", sm.outcome_probs(g), sm.outcome_probs)
+            ou = mk.Target("ou", np.stack([sm.total_over(g, 2.5),
+                                           1 - sm.total_over(g, 2.5)], 1),
+                           lambda x: np.stack([sm.total_over(x, 2.5),
+                                               1 - sm.total_over(x, 2.5)], 1))
+            c = mk.calibrate(shape, [target, ou])
+            np.testing.assert_allclose(c["lh"], lh, rtol=1e-3)
+            np.testing.assert_allclose(c["la"], la, rtol=1e-3)
+
+    def test_interpolated_shape(self):
+        fn = lambda a, b: sm.grid_draw(a, b, .2)         # noqa: E731
+        ip = mk.Interpolated(fn, n=40)
+        a, b = np.array([1.3, .6]), np.array([.9, 2.1])
+        self.assertLess(np.abs(ip(a, b) - fn(a, b)).max(), 5e-4)
+
+    def test_continuation_from_half_time(self):
+        lh, la = np.array([1.4, 1.4]), np.array([1.1, 1.1])
+        x0, y0 = np.array([0, 2]), np.array([0, 0])
+        st = np.zeros(sm.N_STATE)
+        p = mk.halves_from(lh / 2, la / 2, .2, st, x0, y0)
+        np.testing.assert_allclose(p.sum((1, 2)), 1.)
+        self.assertEqual(p[1, :2].sum(), 0.)           # at least 2 home goals
+        time = np.zeros(8)
+        p = mk.intensity_from(lh / 90, la / 90, time, st, x0, y0)
+        np.testing.assert_allclose(p.sum((1, 2)), 1.)
+        self.assertEqual(p[1, :2].sum(), 0.)
+        # a second-half leader wins more often than from level
+        o = sm.outcome_probs(p)
+        self.assertGreater(o[1, 0], o[0, 0])
+
+    def test_blend_recovers_weights(self):
+        rng = np.random.default_rng(0)
+        n = 20000
+        pm = rng.dirichlet([4, 3, 3], n)
+        pq = rng.dirichlet([4, 3, 3], n)
+        true = mk.apply_blend(pm, pq, 1.2, .3)
+        k = (rng.random((n, 1)) > true.cumsum(1)).sum(1)
+        b = mk.fit_blend(pm, pq, k)
+        self.assertAlmostEqual(b["a"], 1.2, delta=4 * b["se_a"])
+        self.assertAlmostEqual(b["b"], .3, delta=4 * b["se_b"])
+
+    def test_derived_metrics(self):
+        p = sm.grid_poisson(np.array([1.4]), np.array([1.1]))
+        d = mk.derived_metrics(p, np.array([1]), np.array([1]))
+        self.assertAlmostEqual(d["score"][0], -np.log(p[0, 1, 1]))
+        self.assertAlmostEqual(d["draw 1-1"][0], -np.log(p[0, 1, 1]))
+        self.assertEqual(set(mk.group_losses(d)), set(mk.DERIVED_GROUPS))
 
     def test_metrics(self):
         p = sm.grid_poisson(np.array([1.5]), np.array([1.]))

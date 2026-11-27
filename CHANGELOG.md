@@ -64,7 +64,8 @@
 - `docs/studies/football`: a study of football score models on real match
   results, out of sample (loader, walk-forward comparison of nine model
   families plus two combinations, executed notebook). The data are read
-  from a local folder and are not part of the repository.
+  from a local folder and are not part of the repository. Includes a
+  comparison with bookmaker odds (`docs/studies/football/market.py`).
 
 ### Changed
 - A subclass of a concrete `Func` inherits the methods it does not
