@@ -789,7 +789,7 @@ def paired_bootstrap(per, mask, base="M0", cols=("score_ll", "rps", "ou2.5_ll",
     Returns a DataFrame indexed by (model, metric).
     """
     rng = np.random.default_rng(seed)
-    models = list(per.index.levels[0])
+    models = list(per.index.get_level_values(0).unique())
     b = per.loc[base][list(cols)].values[mask]
     n = len(b)
     draws = rng.integers(0, n, (n_boot, n))
@@ -1143,7 +1143,328 @@ def main(cache=None, force=False, verbose=True, with_robustness=True):
     return out
 
 
+def copula_analysis(r, cop_walk, estimates_table):
+    """
+    Combine the copula grids with the results of main(): metrics, paired
+    bootstrap against M0, M1, M2, M6 and M10 on the test seasons, the
+    average shift of probability (draws by score, margins, totals) and the
+    mixture with the copula models added.
+    """
+    wf = r["walk_forward"]
+    assert (wf["index"] == cop_walk["index"]).all()
+    m = r["matches"]
+    idx = wf["index"]
+    test = wf["season"] > VALID_LAST
+    hg, ag = m.loc[idx, "hg"].values, m.loc[idx, "ag"].values
+    names = list(cop_walk["grids"])
+    per = {}
+    for k in names:
+        per[k] = metrics(cop_walk["grids"][k][test].astype(float), hg[test],
+                         ag[test]).set_index(idx[test])
+    per_cop = pd.concat(per, names=["model", "match"])
+    per_old = r["per_match"].loc[(slice(None), idx[test]), :]
+    per_all = pd.concat([per_old, per_cop])
+    mask = np.ones(test.sum(), dtype=bool)
+    cols = ("score_ll", "rps", "ou2.5_ll", "btts_ll")
+    boots = {}
+    for base in ("M0", "M1", "M2", "M6", "M10"):
+        sub = per_all.loc[[base] + names]
+        boots[base] = paired_bootstrap(sub, mask, base, cols=cols,
+                                       n_boot=500)
+    means = per_cop.groupby(level="model").mean().loc[names]
+    # where the mass goes
+    shift, observed = {}, None
+    for k in ["M0", "M1", "M2", "M6", "M10"] + names:
+        g = (wf["grids"][k] if k in wf["grids"] else
+             cop_walk["grids"][k])[test].astype(float)
+        shift[k], observed = mass_profile(g, hg[test], ag[test])
+    shift = pd.DataFrame(shift).T
+    # parameters of the walk-forward fits: mean and sd over the splits
+    par = {}
+    for k in names:
+        th = np.array([p[k][0] for p in cop_walk["params"]])
+        par[k] = dict(theta_mean=th.mean(), theta_sd=th.std(),
+                      tau_mean=np.mean([kendall_tau(k.split(":")[1], x)
+                                        for x in th]))
+    par = pd.DataFrame(par).T
+    # mixture with the copula models added
+    valid = ~test
+    all_grids = {k: v for k, v in wf["grids"].items()}
+    all_grids.update(cop_walk["grids"])
+    gv = {k: v[valid] for k, v in all_grids.items()}
+    gt = {k: v[test] for k, v in all_grids.items()}
+    cal = Calibrated(gv, hg[valid], ag[valid])
+    stack = {"stack (+copulas)": cal.predict(gt, False),
+             "stack+cal (+copulas)": cal.predict(gt)}
+    smet = {k: metrics(v, hg[test], ag[test]).set_index(idx[test])
+            for k, v in stack.items()}
+    sm_all = pd.concat([per_all.loc[["M0", "M9"]],
+                        pd.concat(smet, names=["model", "match"]),
+                        pd.concat({"stack+cal": metrics(
+                            r["stack"]["grids"]["stack+cal"], hg[test],
+                            ag[test]).set_index(idx[test])},
+                            names=["model", "match"])])
+    stack_boot = paired_bootstrap(sm_all, mask, "stack+cal", cols=cols,
+                                  n_boot=500)
+    return dict(means=means, bootstrap=boots, shift=shift, observed=observed,
+                parameters=par, estimates=estimates_table,
+                weights=cal.weights, stack_means=pd.DataFrame(
+                    {k: v.mean() for k, v in smet.items()}).T,
+                stack_vs_previous=stack_boot, names=names)
+
+
+def copula_main(cache=None, force=False, verbose=True):
+    """The copula comparison (about 10 minutes after main()); returns the
+    dict of copula_analysis plus the robustness of the two best families."""
+    import pickle
+    path = (cache or cache_path()) + ".copula"
+    if not force and os.path.exists(path):
+        with open(path, "rb") as fh:
+            return pickle.load(fh)
+    r = main(cache=cache)
+    m, g = prepare()
+    hyper = r["hyper"]
+    est = copula_estimates(m, ridge=hyper["ridge"])
+    walk = run_copula_walk(m, hyper, verbose=verbose)
+    out = copula_analysis(r, walk, est)
+    out["walk_forward"] = walk
+    # robustness: the two families with the best static-base score
+    best = out["means"].loc[[k for k in out["names"] if k.startswith("C:")]
+                            ].score_ll.sort_values().index[:2]
+    fams = [k.split(":")[1] for k in best]
+    tables = football_data.load_all()
+    rob = {}
+    for name, key in (("football-data", "football_data"),
+                      ("oddsportal", "oddsportal")):
+        d = prepare_table(tables[key])
+        res = run_robustness(d, hyper, ROBUST_SEASONS[name], models=("M0",),
+                             verbose=False)
+        cw = run_copula_walk(d, hyper, families=fams,
+                             seasons=ROBUST_SEASONS[name], verbose=False)
+        hg, ag = d.loc[res["index"], "hg"].values, d.loc[res["index"],
+                                                         "ag"].values
+        per = {"M0": metrics(res["grids"]["M0"].astype(float), hg,
+                             ag).set_index(res["index"])}
+        for k, v in cw["grids"].items():
+            per[k] = metrics(v.astype(float), hg, ag).set_index(cw["index"])
+        per = pd.concat(per, names=["model", "match"])
+        rob[name] = dict(
+            n_matches=len(hg), families=fams,
+            means=per.groupby(level="model").mean(),
+            bootstrap=paired_bootstrap(per, np.ones(len(hg), dtype=bool),
+                                       "M0", n_boot=500),
+            theta={k: float(np.mean([p[k][0] for p in cw["params"]]))
+                   for k in cw["grids"]})
+    out["robustness"] = rob
+    with open(path, "wb") as fh:
+        pickle.dump(out, fh)
+    return out
+
+
 if __name__ == "__main__":
     r = main()
     pd.set_option("display.width", 200)
     print(r["test"].round(4).to_string())
+
+
+# ------------------------------------------------------- copula families
+
+def _debye1(a):
+    from scipy.integrate import quad
+    return quad(lambda t: t / np.expm1(t), 0, a)[0] / a if a != 0 else 1.
+
+
+def _tau_frank(a):
+    return 1 - 4 / a * (1 - _debye1(a)) if a != 0 else 0.
+
+
+def _tau_amh(t):
+    if abs(t) < 1e-8:
+        return 0.
+    return (3 * t - 2) / (3 * t) - 2 * (1 - t) ** 2 * np.log(1 - t) / (3 * t * t)
+
+
+def _copulas():
+    from maxlike.func.copula import (Gaussian, Frank, Clayton, Gumbel,
+                                     AkiMikhailHaq)
+    # name: (class, lower bound, upper bound, survival, Kendall tau, tail)
+    return {
+        "Gaussian": (Gaussian, -.6, .6, False,
+                     lambda r: 2 / np.pi * np.arcsin(r), "none"),
+        "Frank": (Frank, -6., 6., False, _tau_frank, "none"),
+        "AMH": (AkiMikhailHaq, -.99, .99, False, _tau_amh, "weak"),
+        "Clayton": (Clayton, 1e-3, 4., False, lambda a: a / (a + 2),
+                    "lower (low scores)"),
+        "Clayton-S": (Clayton, 1e-3, 4., True, lambda a: a / (a + 2),
+                      "upper (high scores)"),
+        "Gumbel": (Gumbel, 1., 4., False, lambda a: 1 - 1 / a,
+                   "upper (high scores)"),
+        "Gumbel-S": (Gumbel, 1., 4., True, lambda a: 1 - 1 / a,
+                     "lower (low scores)"),
+    }
+
+
+COPULA_NAMES = ["Gaussian", "Frank", "AMH", "Clayton", "Clayton-S", "Gumbel",
+                "Gumbel-S"]
+
+
+def grid_copula_family(lh, la, family, theta):
+    """
+    Joint score grid P(i, j) = C(F(i), G(j)) - C(F(i-1), G(j)) -
+    C(F(i), G(j-1)) + C(F(i-1), G(j-1)) with Poisson marginals and the
+    copula `family` of maxlike.func.copula. '-S' is the survival copula
+    C^(u, v) = u + v - 1 + C(1 - u, 1 - v), computed by reversing both
+    marginals (the upper tail of C becomes the lower tail: the low scores).
+    """
+    cls, lo, hi, survival, _, _ = _copulas()[family]
+    if family == "Frank" and abs(theta) < 1e-4:
+        theta = 1e-4
+    if family == "Gumbel" or family == "Gumbel-S":
+        theta = max(theta, 1.)
+    p, q = pois_pmf(lh), pois_pmf(la)
+    if survival:
+        p, q = p[:, ::-1], q[:, ::-1]
+    joint = np.asarray(cls(theta)([p, q]).values)
+    if survival:
+        joint = joint[:, ::-1, ::-1]
+    return normalise(np.maximum(joint, 0))
+
+
+def _loglik_copula(lh, la, hg, ag, family, theta):
+    p = grid_copula_family(lh, la, family, theta)
+    n = len(lh)
+    return np.log(np.maximum(p[np.arange(n), np.minimum(hg, GRID - 1),
+                               np.minimum(ag, GRID - 1)], 1e-12)).sum()
+
+
+def fit_copula(lh, la, hg, ag, family, n_max=2500, seed=0, se=False):
+    """
+    Copula parameter by maximum likelihood with the Poisson marginals of
+    the rates (lh, la) held fixed (a one-dimensional bounded search on a
+    subsample of at most n_max matches). With se=True returns also the
+    standard error from the curvature of the profile log-likelihood. The
+    copulas of the library have no derivatives, so this is a two-stage fit.
+    Returns (theta, se or None, log-likelihood gain over independence).
+    """
+    from scipy.optimize import minimize_scalar
+    cls, lo, hi, _, _, _ = _copulas()[family]
+    ix = np.arange(len(lh))
+    if len(ix) > n_max:
+        ix = np.sort(np.random.default_rng(seed).choice(ix, n_max,
+                                                        replace=False))
+    a, b, x, y = lh[ix], la[ix], hg[ix], ag[ix]
+    f = lambda t: -_loglik_copula(a, b, x, y, family, t)    # noqa: E731
+    r = minimize_scalar(f, bounds=(lo, hi), method="bounded",
+                        options={"xatol": 2e-3})
+    theta = float(r.x)
+    indep = {"Gumbel": 1., "Gumbel-S": 1., "Clayton": 1e-3,
+             "Clayton-S": 1e-3}.get(family, 1e-4 if family == "Frank" else 0.)
+    gain = -r.fun + f(indep)
+    if gain < 0:                           # boundary: independence
+        theta, gain = indep, 0.
+    err = None
+    if se:
+        h = .02 * (hi - lo) / 2
+        t0 = min(max(theta, lo + h), hi - h)
+        d2 = (f(t0 + h) - 2 * f(t0) + f(t0 - h)) / h ** 2
+        err = float(1 / np.sqrt(d2)) if d2 > 0 else np.nan
+    return theta, err, float(gain)
+
+
+def kendall_tau(family, theta):
+    return float(_copulas()[family][4](theta))
+
+
+def rates_at(fit, test, period):
+    """rates of a dynamic RateFit with the strengths of `period` (array)"""
+    n = len(fit.team_ix)
+    att, dfn = np.zeros((n + 1, fit.attack.shape[1])), np.zeros(
+        (n + 1, fit.attack.shape[1]))
+    att[:-1], dfn[:-1] = fit.attack, fit.defence
+    h = test[fit.keys[0]].map(fit.team_ix).fillna(n).astype(int).values
+    a = test[fit.keys[1]].map(fit.team_ix).fillna(n).astype(int).values
+    lg = test.league.map(fit.league_ix).values.astype(int)
+    per = np.minimum(np.asarray(period), fit.attack.shape[1] - 1)
+    base = fit.mu[lg]
+    return (np.exp(base + att[h, per] - dfn[a, per] + fit.home[lg] / 2),
+            np.exp(base + att[a, per] - dfn[h, per] - fit.home[lg] / 2))
+
+
+def run_copula_split(m, train_ix, test_ix, t, b, hyper, families):
+    """grids {'C:fam' (static base), 'CD:fam' (dynamic base)}, params"""
+    train, test = m.loc[train_ix].copy(), m.loc[test_ix]
+    ridge = hyper["ridge"]
+    t0 = t - WINDOW
+    train["period"] = (train.season - t0) * BLOCKS + train.block
+    fp = (t - t0) * BLOCKS + b
+    f0 = RateFit(train, "poisson", ridge=ridge)
+    f6 = RateFit(train, "poisson", ridge=ridge, sigma=hyper["sigma"],
+                 forecast_period=fp)
+    bases = {"C": (f0.rates(train), f0.rates(test)),
+             "CD": (rates_at(f6, train, train.period.values),
+                    f6.rates(test))}
+    hg, ag = train.hg.values, train.ag.values
+    grids, par = {}, {}
+    for tag, (rtr, rte) in bases.items():
+        for fam in families:
+            theta, _, gain = fit_copula(rtr[0], rtr[1], hg, ag, fam)
+            grids["%s:%s" % (tag, fam)] = grid_copula_family(
+                rte[0], rte[1], fam, theta).astype(np.float32)
+            par["%s:%s" % (tag, fam)] = (theta, gain)
+    return grids, par
+
+
+def run_copula_walk(m, hyper, families=COPULA_NAMES, seasons=None,
+                    verbose=True):
+    sp = [s for s in splits(m) if seasons is None or s[0] in seasons]
+    parts, index, params = {}, [], []
+    t0 = time.time()
+    for k, (t, b, tr, te) in enumerate(sp):
+        grids, par = run_copula_split(m, tr, te, t, b, hyper, families)
+        for name, g in grids.items():
+            parts.setdefault(name, []).append(g)
+        index.append(te)
+        params.append(dict(season=t, block=b, **par))
+        if verbose:
+            print("copula split %d/%d season %d block %d, %.0fs" % (
+                k + 1, len(sp), t, b, time.time() - t0), flush=True)
+    index = np.concatenate(index)
+    return dict(index=index, season=m.loc[index, "season"].values,
+                grids={k: np.concatenate(v) for k, v in parts.items()},
+                params=params)
+
+
+def copula_estimates(m, ridge=RIDGE, families=COPULA_NAMES):
+    """in-sample dependence parameters with standard errors on all
+    matches (static strengths per team and season as marginals)"""
+    m = season_keys(m)
+    f0 = RateFit(m, "poisson", ridge=ridge, keys=("home_sk", "away_sk"))
+    lh, la = f0.rates(m, ) if False else f0.rates(m)
+    rows = {}
+    for fam in families:
+        theta, se, gain = fit_copula(lh, la, m.hg.values, m.ag.values, fam,
+                                     n_max=len(m), se=True)
+        rows[fam] = dict(theta=theta, se=se, tau=kendall_tau(fam, theta),
+                         loglik_gain=gain,
+                         tail=_copulas()[fam][5])
+    return pd.DataFrame(rows).T
+
+
+def mass_profile(grids, hg, ag):
+    """
+    Where the probability goes: mean over matches of the probability of the
+    draws by score, the one-goal margins and the total goals, for the score
+    grids `grids` (n, G, G) and for the observed scores (hg, ag).
+    """
+    i, j = np.indices((GRID, GRID))
+    tot = i + j
+    cells = {"0-0": (i == 0) & (j == 0), "1-1": (i == 1) & (j == 1),
+             "2-2": (i == 2) & (j == 2), "3-3+": (i == j) & (i >= 3),
+             "any draw": i == j, "margin 1": abs(i - j) == 1,
+             "margin 2": abs(i - j) == 2, "margin 3+": abs(i - j) >= 3,
+             "total 0": tot == 0, "total 1": tot == 1, "total 2": tot == 2,
+             "total 3": tot == 3, "total 4": tot == 4, "total 5+": tot >= 5}
+    hg, ag = np.minimum(hg, GRID - 1), np.minimum(ag, GRID - 1)
+    obs = {k: float(c[hg, ag].mean()) for k, c in cells.items()}
+    out = {k: grids[:, c].sum(1).mean() for k, c in cells.items()}
+    return pd.Series(out), pd.Series(obs)

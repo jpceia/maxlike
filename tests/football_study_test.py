@@ -140,6 +140,46 @@ class Test(unittest.TestCase):
         lh, la = f.rates(m.iloc[:5])
         self.assertEqual(lh.shape, (5,))
 
+    def test_copula_families(self):
+        lh, la = np.array([1.4, .9]), np.array([1.1, 1.6])
+        p0 = sm.grid_poisson(lh, la)
+        for fam in sm.COPULA_NAMES:
+            cls, lo, hi, _, _, _ = sm._copulas()[fam]
+            theta = {"Gumbel": 1.05, "Gumbel-S": 1.05, "Clayton": .1,
+                     "Clayton-S": .1}.get(fam, .1)
+            p = sm.grid_copula_family(lh, la, fam, theta)
+            np.testing.assert_allclose(p.sum((1, 2)), 1.)
+            self.assertTrue((p >= 0).all(), fam)
+            # a weak dependence stays close to independence
+            self.assertLess(np.abs(p - p0).max(), .03, fam)
+        # Clayton: lower-tail dependence raises 0-0; its survival version
+        # does not
+        c = sm.grid_copula_family(lh, la, "Clayton", .5)
+        cs = sm.grid_copula_family(lh, la, "Clayton-S", .5)
+        self.assertGreater(c[0, 0, 0], p0[0, 0, 0])
+        self.assertLess(cs[0, 0, 0], c[0, 0, 0])
+        # independence limits
+        np.testing.assert_allclose(
+            sm.grid_copula_family(lh, la, "Gaussian", 0.), p0, atol=1e-12)
+        np.testing.assert_allclose(
+            sm.grid_copula_family(lh, la, "AMH", 0.), p0, atol=1e-12)
+
+    def test_copula_fit_and_tau(self):
+        rng = np.random.default_rng(1)
+        n = 4000
+        lh, la = np.full(n, 1.4), np.full(n, 1.1)
+        p = sm.grid_copula_family(lh, la, "Clayton", .6)
+        k = (rng.random((n, 1)) > p.reshape(n, -1).cumsum(1)).sum(1)
+        hg, ag = k // sm.GRID, k % sm.GRID
+        theta, se, gain = sm.fit_copula(lh, la, hg, ag, "Clayton", se=True)
+        self.assertAlmostEqual(theta, .6, delta=4 * se)
+        self.assertGreater(gain, 10)
+        self.assertAlmostEqual(sm.kendall_tau("Clayton", 2.), .5)
+        self.assertAlmostEqual(sm.kendall_tau("Gaussian", .5),
+                               2 / np.pi * np.arcsin(.5))
+        self.assertAlmostEqual(sm.kendall_tau("Gumbel", 2.), .5)
+        self.assertGreater(sm.kendall_tau("Frank", 5.), 0)
+
     def test_metrics(self):
         p = sm.grid_poisson(np.array([1.5]), np.array([1.]))
         mt = sm.metrics(p, np.array([2]), np.array([1]))
