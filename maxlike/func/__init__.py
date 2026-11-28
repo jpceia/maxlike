@@ -6,3 +6,6 @@ from .matrix import MarkovMatrix, MarkovVector, CollapseMatrix
 from .sigmoid import Sigmoid, Logistic, ArcTan
 from .order_statistic import FirstOrderStatistic
 from .score import DiagonalInflatedPoisson, DixonColes, BivariatePoisson
+from .count_process import (Ingarch, Hawkes, HawkesBinned, branching_ratio,
+                            simulate_ingarch, simulate_hawkes,
+                            simulate_hawkes_counts)

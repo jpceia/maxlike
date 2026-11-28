@@ -10,7 +10,8 @@ from maxlike.func import (
     RandomWalk, Exp,
     Log, Sigmoid, Logistic, Poisson, LogNegativeBinomial, NegativeBinomial,
     Sum, Product, Collapse, MarkovMatrix, MarkovVector, CollapseMatrix,
-    DiagonalInflatedPoisson, DixonColes, BivariatePoisson)
+    DiagonalInflatedPoisson, DixonColes, BivariatePoisson,
+    Ingarch, Hawkes, HawkesBinned)
 from .numdiff import derivative_errors
 
 
@@ -302,6 +303,55 @@ def composite():
     }
 
 
+# count processes: 40 hourly counts, 12 hourly bins with 30 event times
+COUNTS = rng.poisson(3, 40)
+COUNTS2 = rng.poisson(3, (2, 20))
+EVENTS = np.sort(rng.uniform(0, 12, 30))
+ETA = rng.normal(-.3, .3, 12)
+
+
+def count_models():
+    def scalar(k):
+        f = Sum(1)
+        f.add(Scalar(), k, [])
+        return f
+
+    seasonal = Sum(1)
+    seasonal.add(Take(np.arange(40) % 4), 0, 0)
+    seasonal.add(Ingarch(COUNTS), [1, 2], 0)
+    return {
+        "Ingarch": (Ingarch(COUNTS), [.3, .5]),
+        "Ingarch (u0 estimated)": (
+            Ingarch(COUNTS, estimate_init=True), [.3, .5, .2]),
+        "Ingarch (2 series)": (Ingarch(COUNTS2), [.3, .5]),
+        "Ingarch (b > 1)": (Ingarch(COUNTS[:15]), [.2, 1.3]),
+        "Sum of Take and Ingarch": (seasonal, [A[:1].repeat(4) + 1, .3, .5]),
+        "Poisson @ Exp @ (Take and Ingarch)": (
+            Poisson(8) @ Exp() @ seasonal, [A[:1].repeat(4) + 1, .3, .5]),
+        "NegativeBinomial @ Exp @ (Take and Ingarch)": (
+            NegativeBinomial(8, 2.) @ Exp() @ seasonal,
+            [A[:1].repeat(4) + 1, .3, .5]),
+        "Hawkes": (Hawkes(EVENTS, 12), [ETA, -1., -.2]),
+        "Hawkes (scalar eta)": (Hawkes(EVENTS, 12, width=1.), [-.3, -1., -.2]),
+        "Hawkes (bins of width 2)": (Hawkes(EVENTS, 6, width=2.),
+                                     [ETA[:6], -1., .3]),
+        "Hawkes @ Sum": (
+            Hawkes(EVENTS, 12) @ [
+                Sum(1).add(Take(np.arange(12) % 3), 0, 0),
+                scalar(1), scalar(2)],
+            [np.array([-.2, -.5, .1]), -1., -.2]),
+        "HawkesBinned": (HawkesBinned(COUNTS),
+                         [rng.normal(.5, .2, 40), -1., -.2]),
+        "HawkesBinned (2 series)": (HawkesBinned(COUNTS2),
+                                    [rng.normal(.5, .2, (2, 20)), -1., -.2]),
+        "HawkesBinned @ Sum": (
+            HawkesBinned(COUNTS) @ [
+                Sum(1).add(Take(np.arange(40) % 4), 0, 0),
+                scalar(1), scalar(2)],
+            [np.array([.5, .6, .4, .7]), -1., -.2]),
+    }
+
+
 class Test(unittest.TestCase):
 
     def check(self, cases):
@@ -323,6 +373,9 @@ class Test(unittest.TestCase):
 
     def test_scores(self):
         self.check(SCORES)
+
+    def test_count_models(self):
+        self.check(count_models())
 
     def test_score_probabilities_sum_to_one(self):
         # the three joint distributions are normalised on a large grid

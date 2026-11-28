@@ -66,6 +66,18 @@
   families plus two combinations, executed notebook). The data are read
   from a local folder and are not part of the repository. Includes a
   comparison with bookmaker odds (`docs/studies/football/market.py`).
+- Count processes with a dynamic intensity (`func.count_process`):
+  `Ingarch` (log-linear Poisson autoregression, the recursion on
+  `log(1 + n)` with a persistence term), `Hawkes` (log-likelihood of event
+  times under an exponential-kernel Hawkes process, O(n) recursion, log
+  parameters so that alpha >= 0 and beta > 0) and `HawkesBinned` (the
+  hourly-count approximation of the same process), all with exact first
+  and second derivatives. They compose with `Take` / `Sum` baselines and
+  with `Poisson`, `NegativeBinomial` and `LogLikelihood`. Simulators that
+  continue a path from its last state: `simulate_ingarch`,
+  `simulate_hawkes` (Ogata thinning), `simulate_hawkes_counts`.
+  Synthetic study in `docs/studies/counts` (constant / seasonal / INGARCH /
+  Hawkes against Poisson / negative binomial).
 
 ### Changed
 - A subclass of a concrete `Func` inherits the methods it does not
